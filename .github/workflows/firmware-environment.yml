@@ -202,9 +202,16 @@ jobs:
           rc=0
           timeout 20s qemu-system-riscv32 -machine virt -cpu rv32 -bios none -m 256 -display none -serial stdio -monitor none -kernel "$elf" > /work/boot.log 2>&1 || rc=$?
           cat /work/boot.log
+          echo "QEMU_EXIT=$rc"
           test "$rc" -eq 0 || test "$rc" -eq 124
-          grep -Fx ZEPHYR_UART_TIMER_RAM_PASS /work/boot.log
-          if grep -Eq 'RAM_FAIL|TIMER_FAIL|FATAL ERROR' /work/boot.log; then exit 1; fi
+          python3 - <<'PY'
+          from pathlib import Path
+          raw = Path("/work/boot.log").read_bytes()
+          lines = raw.replace(b"\r\n", b"\n").split(b"\n")
+          assert b"ZEPHYR_UART_TIMER_RAM_PASS" in lines, "missing exact serial result"
+          assert not any(bad in raw for bad in (b"RAM_FAIL", b"TIMER_FAIL", b"FATAL ERROR")), "failure marker"
+          print("SERIAL_RESULT_VALIDATED")
+          PY
           sha256sum "$elf" /work/build/zephyr/zephyr.dts /work/build/zephyr/.config /work/python-inventory.txt /work/os-inventory.txt
           echo "ZEPHYR_NATIVE_ENVIRONMENT_PASS toolchain=$MODE"
           EOF
