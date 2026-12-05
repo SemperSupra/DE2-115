@@ -134,7 +134,8 @@ jobs:
               tar -xJf zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz -C /opt && \
               mv /opt/zephyr-sdk-1.0.1 /opt/zephyr-sdk && \
               tar -xJf toolchain_gnu_linux-x86_64_riscv64-zephyr-elf.tar.xz -C /opt/zephyr-sdk && \
-              test -x /opt/zephyr-sdk/riscv64-zephyr-elf/bin/riscv64-zephyr-elf-gcc && \
+              mkdir -p /opt/zephyr-sdk/gnu && mv /opt/zephyr-sdk/riscv64-zephyr-elf /opt/zephyr-sdk/gnu/ && \
+              test -x /opt/zephyr-sdk/gnu/riscv64-zephyr-elf/bin/riscv64-zephyr-elf-gcc && \
               /opt/zephyr-sdk/setup.sh -c && rm -rf /tmp/sdk; \
             fi
           ENV ZEPHYR_BASE=/opt/firmware/zephyr
@@ -147,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/firmware"
-          mkdir -p out/app/src out/home
+          mkdir -p out/app/src out/home out/cache
           cat > out/app/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.20.0)
           find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
@@ -188,7 +189,9 @@ jobs:
           cmake --version | head -1
           pip freeze > /work/python-inventory.txt
           dpkg-query -W > /work/os-inventory.txt
-          west build -b qemu_riscv32 -d /work/build /work/app
+          args=(-DUSER_CACHE_DIR=/work/cache)
+          if [ "$MODE" = gcc ]; then args+=(-DSYSROOT_DIR=/usr/lib/riscv64-unknown-elf); fi
+          west build -b qemu_riscv32 -d /work/build /work/app -- "${args[@]}"
           elf=/work/build/zephyr/zephyr.elf
           riscv64-unknown-elf-readelf -h -A "$elf" | tee /work/elf.txt
           grep -Eq "Class:.*ELF32" /work/elf.txt
