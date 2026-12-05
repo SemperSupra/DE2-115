@@ -73,6 +73,37 @@ jobs:
             printf "puts [expr {20 + 22}]\n" | tclsh | grep -Fx 42
           '
           echo CONTAINER_NATIVE_SMOKE_PASS
+      - name: Native bind-mount installation and runtime isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/oci-smoke"
+          mkdir base-context installed scratch project
+          sed -e '/^COPY /d' -e '/^RUN chmod /d' -e '/^ENTRYPOINT /d' context/Dockerfile > base-context/Dockerfile
+          base="$(docker image inspect ubuntu:24.04 --format '{{index .RepoDigests 0}}')"
+          docker build --build-arg "BASE=$base" --iidfile base.id base-context
+          image="$(cat base.id)"
+          before="$(sha256sum restored/tool.sh restored/components/support.txt)"
+          common=(--rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 1024 --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,size=64m --mount "type=bind,src=$PWD/scratch,dst=/scratch")
+          docker run "${common[@]}" --mount "type=bind,src=$PWD/restored,dst=/inputs,readonly" --mount "type=bind,src=$PWD/installed,dst=/opt/fixture" --entrypoint /bin/bash "$image" -ec '
+            test "$(id -u)" -ne 0
+            test ! -w /inputs
+            mkdir /scratch/payload
+            cp -a /inputs/. /scratch/payload/
+            chmod +x /scratch/payload/tool.sh
+            cp -a /scratch/payload/. /opt/fixture/
+            test ! -e /var/run/docker.sock
+          '
+          test "$(sha256sum restored/tool.sh restored/components/support.txt)" = "$before"
+          docker run "${common[@]}" --mount "type=bind,src=$PWD/installed,dst=/opt/fixture,readonly" --mount "type=bind,src=$PWD/project,dst=/workspace" --workdir /workspace --entrypoint /bin/bash "$image" -ec '
+            test ! -w /opt/fixture
+            test "$( /opt/fixture/tool.sh )" = "synthetic-tool 1.0 Build 42"
+            printf "synthetic output\n" > product.txt
+            test ! -e /inputs
+          '
+          grep -Fx 'synthetic output' project/product.txt
+          test "$(stat -c '%u' project/product.txt)" = "$(id -u)"
+          echo BIND_MOUNT_LIFECYCLE_PASS
   windows:
     runs-on: windows-2022
     timeout-minutes: 8
@@ -98,5 +129,47 @@ jobs:
             if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw 'Fixture missing' }
             Write-Output "PS51_NATIVE_SMOKE_PASS version=$($PSVersionTable.PSVersion)"
           } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
+      - name: Native Windows ORAS digest-pinned OCI round trip
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command oras -ErrorAction SilentlyContinue)) {
+            $env:GOBIN = Join-Path $env:RUNNER_TEMP 'oci-bin'
+            & go install oras.land/oras/cmd/oras@v1.3.0
+            if ($LASTEXITCODE -ne 0) { throw 'ORAS build failed' }
+            $env:PATH = "$env:GOBIN;$env:PATH"
+          }
+          & oras version
+          if ($LASTEXITCODE -ne 0) { throw 'ORAS unavailable' }
+          $root = Join-Path $env:RUNNER_TEMP ('oci-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path (Join-Path $root 'input/components') -Force | Out-Null
+          Push-Location $root
+          try {
+            [IO.File]::WriteAllText((Join-Path $root 'input/tool.cmd'), '@echo synthetic')
+            [IO.File]::WriteAllText((Join-Path $root 'input/components/support.txt'), 'public synthetic fixture')
+            Push-Location input
+            try {
+              & oras push --oci-layout ../layout:fixture tool.cmd components/support.txt
+              if ($LASTEXITCODE -ne 0) { throw 'OCI push failed' }
+            } finally { Pop-Location }
+            & oras manifest fetch --oci-layout --output manifest.json layout:fixture
+            if ($LASTEXITCODE -ne 0) { throw 'manifest fetch failed' }
+            $digest = 'sha256:' + (Get-FileHash -Algorithm SHA256 manifest.json).Hash.ToLowerInvariant()
+            & oras pull --oci-layout --output restored "layout@$digest"
+            if ($LASTEXITCODE -ne 0) { throw 'OCI pull failed' }
+            foreach ($name in @('tool.cmd','components/support.txt')) {
+              $a = (Get-FileHash -Algorithm SHA256 (Join-Path 'input' $name)).Hash
+              $b = (Get-FileHash -Algorithm SHA256 (Join-Path 'restored' $name)).Hash
+              if ($a -ne $b) { throw 'Payload mismatch' }
+            }
+            $missing = 'sha256:' + ('0' * 64)
+            & oras pull --oci-layout --output rejected "layout@$missing"
+            if ($LASTEXITCODE -eq 0) { throw 'Absent digest accepted' }
+            $LASTEXITCODE = 0
+            Write-Output "WINDOWS_OCI_ROUNDTRIP_PASS digest=$digest"
+          } finally {
+            Pop-Location
             Remove-Item -LiteralPath $root -Recurse -Force
           }
