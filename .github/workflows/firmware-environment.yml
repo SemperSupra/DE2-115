@@ -1,0 +1,197 @@
+name: Public RISC-V firmware environment qualification
+on:
+  push:
+    paths:
+      - '.github/workflows/firmware-environment.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  rv32-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Build native bare-metal tools and execute an RV32IM program
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rv32/context" "$RUNNER_TEMP/rv32/out"
+          cd "$RUNNER_TEMP/rv32"
+          cat > context/Dockerfile <<'EOF'
+          FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf qemu-system-misc device-tree-compiler && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build --iidfile base.id context
+          image="$(cat base.id)"
+          docker image inspect "$image" --format 'IMAGE_ID={{.Id}} SIZE={{.Size}}'
+          cat > out/demo.S <<'EOF'
+          .section .text
+          .global _start
+          _start:
+            li t0, 6
+            li t1, 7
+            mul t2, t0, t1
+            li t3, 42
+            bne t2, t3, fail
+            la t0, cell
+            sw t2, 0(t0)
+            lw t4, 0(t0)
+            bne t4, t3, fail
+            la t1, pass_text
+            li t4, 0x5555
+            j print
+          fail:
+            la t1, fail_text
+            li t4, 0x13333
+          print:
+            li t0, 0x10000000
+          next:
+            lbu t2, 0(t1)
+            beqz t2, finish
+          wait_tx:
+            lbu t3, 5(t0)
+            andi t3, t3, 32
+            beqz t3, wait_tx
+            sb t2, 0(t0)
+            addi t1, t1, 1
+            j next
+          finish:
+            li t0, 0x100000
+            sw t4, 0(t0)
+          stop:
+            wfi
+            j stop
+          .section .rodata
+          pass_text: .asciz "RV32_MULTIPLY_RAM_PASS\n"
+          fail_text: .asciz "RV32_MULTIPLY_RAM_FAIL\n"
+          .section .bss
+          .balign 4
+          cell: .space 4
+          EOF
+          cat > out/demo.ld <<'EOF'
+          ENTRY(_start)
+          SECTIONS {
+            . = 0x80000000;
+            .text : { *(.text*) }
+            .rodata : { *(.rodata*) }
+            .bss : { *(.bss*) }
+          }
+          EOF
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,size=128m --mount "type=bind,src=$PWD/out,dst=/work" --workdir /work "$image" bash -ec '
+            set -euo pipefail
+            riscv64-unknown-elf-gcc --version | head -1
+            qemu-system-riscv32 --version | head -1
+            riscv64-unknown-elf-gcc -march=rv32im_zicsr -mabi=ilp32 -nostdlib -nostartfiles -Wl,-T,demo.ld,--build-id=none -o demo.elf demo.S
+            riscv64-unknown-elf-readelf -h -A demo.elf | tee elf.txt
+            grep -Eq "Class:.*ELF32" elf.txt
+            grep -Eq "Machine:.*RISC-V" elf.txt
+            grep -Eq "Tag_RISCV_arch:.*rv32i.*_m" elf.txt
+            riscv64-unknown-elf-gcc -march=rv64im_zicsr -mabi=lp64 -c -o wrong64.o demo.S
+            riscv64-unknown-elf-readelf -h wrong64.o > negative.txt
+            grep -Eq "Class:.*ELF64" negative.txt
+            if grep -Eq "Class:.*ELF32" negative.txt; then exit 1; fi
+            timeout 30s qemu-system-riscv32 -machine virt -cpu rv32 -bios none -m 128 -display none -serial stdio -monitor none -kernel demo.elf | tee boot.log
+            grep -Fx RV32_MULTIPLY_RAM_PASS boot.log
+            sha256sum demo.elf
+            echo RV32_NATIVE_ENVIRONMENT_PASS
+          '
+  zephyr-qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [gcc, sdk]
+    env:
+      ZEPHYR_REV: 684c9e8f32e4373a21098559f748f06915f950c9
+      SDK_VERSION: 1.0.1
+      MODE: ${{ matrix.toolchain }}
+    steps:
+      - name: Build public upstream firmware container
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/firmware/context" "$RUNNER_TEMP/firmware/out"
+          cd "$RUNNER_TEMP/firmware"
+          cat > context/Dockerfile <<'EOF'
+          FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          ARG ZEPHYR_REV
+          ARG SDK_VERSION
+          ARG MODE
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build make gcc g++ gperf device-tree-compiler python3 python3-venv gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf qemu-system-misc xz-utils file wget && rm -rf /var/lib/apt/lists/*
+          RUN python3 -m venv /opt/venv
+          ENV PATH=/opt/venv/bin:$PATH
+          RUN mkdir -p /opt/firmware/zephyr && git -C /opt/firmware/zephyr init -q && git -C /opt/firmware/zephyr remote add origin https://github.com/zephyrproject-rtos/zephyr.git && git -C /opt/firmware/zephyr fetch --depth 1 origin "$ZEPHYR_REV" && git -C /opt/firmware/zephyr checkout --detach FETCH_HEAD && test "$(git -C /opt/firmware/zephyr rev-parse HEAD)" = "$ZEPHYR_REV"
+          RUN pip install --no-cache-dir -r /opt/firmware/zephyr/scripts/requirements-base.txt && pip install --no-cache-dir west==1.5.0 pyelftools==0.33
+          WORKDIR /opt/firmware
+          RUN west init -l zephyr && git config --system --add safe.directory /opt/firmware/zephyr
+          RUN if [ "$MODE" = sdk ]; then cd zephyr && west sdk install --version "$SDK_VERSION" --gnu-toolchains riscv64-zephyr-elf --no-hosttools --install-dir /opt/zephyr-sdk; fi
+          ENV ZEPHYR_BASE=/opt/firmware/zephyr
+          ENV QEMU_BIN_PATH=/usr/bin
+          EOF
+          docker build --build-arg "ZEPHYR_REV=$ZEPHYR_REV" --build-arg "SDK_VERSION=$SDK_VERSION" --build-arg "MODE=$MODE" --iidfile image.id context
+          docker image inspect "$(cat image.id)" --format 'IMAGE_ID={{.Id}} SIZE={{.Size}}'
+      - name: Offline build and boot a public synthetic Zephyr application
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/firmware"
+          mkdir -p out/app/src out/home
+          cat > out/app/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.20.0)
+          find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+          project(riscv_environment_probe)
+          target_sources(app PRIVATE src/main.c)
+          EOF
+          cat > out/app/prj.conf <<'EOF'
+          CONFIG_PRINTK=y
+          CONFIG_MINIMAL_LIBC=y
+          CONFIG_PICOLIBC=n
+          EOF
+          cat > out/app/src/main.c <<'EOF'
+          #include <zephyr/kernel.h>
+          #include <zephyr/sys/printk.h>
+          #include <stdint.h>
+          static volatile uint32_t ram[1024];
+          int main(void) {
+              for (unsigned i = 0; i < 1024; ++i) ram[i] = i ^ 0xa5a55a5aU;
+              for (unsigned i = 0; i < 1024; ++i)
+                  if (ram[i] != (i ^ 0xa5a55a5aU)) { printk("RAM_FAIL\n"); return 1; }
+              int64_t before = k_uptime_get();
+              k_msleep(150);
+              if (k_uptime_get() - before < 100) { printk("TIMER_FAIL\n"); return 1; }
+              printk("ZEPHYR_UART_TIMER_RAM_PASS\n");
+              return 0;
+          }
+          EOF
+          cat > out/build-run.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          case "$MODE" in
+            gcc) export ZEPHYR_TOOLCHAIN_VARIANT=cross-compile CROSS_COMPILE=/usr/bin/riscv64-unknown-elf- ;;
+            sdk) export ZEPHYR_TOOLCHAIN_VARIANT=zephyr ZEPHYR_SDK_INSTALL_DIR=/opt/zephyr-sdk ;;
+            *) exit 2 ;;
+          esac
+          git -C "$ZEPHYR_BASE" rev-parse HEAD
+          west --version
+          cmake --version | head -1
+          pip freeze > /work/python-inventory.txt
+          dpkg-query -W > /work/os-inventory.txt
+          west build -b qemu_riscv32 -d /work/build /work/app
+          elf=/work/build/zephyr/zephyr.elf
+          riscv64-unknown-elf-readelf -h -A "$elf" | tee /work/elf.txt
+          grep -Eq "Class:.*ELF32" /work/elf.txt
+          grep -Eq "Machine:.*RISC-V" /work/elf.txt
+          grep -Eq "Tag_RISCV_arch:.*rv32" /work/elf.txt
+          test -s /work/build/zephyr/zephyr.dts
+          test -s /work/build/zephyr/.config
+          rc=0
+          timeout 20s qemu-system-riscv32 -machine virt -cpu rv32 -bios none -m 256 -display none -serial stdio -monitor none -kernel "$elf" > /work/boot.log 2>&1 || rc=$?
+          cat /work/boot.log
+          test "$rc" -eq 0 || test "$rc" -eq 124
+          grep -Fx ZEPHYR_UART_TIMER_RAM_PASS /work/boot.log
+          if grep -Eq 'RAM_FAIL|TIMER_FAIL|FATAL ERROR' /work/boot.log; then exit 1; fi
+          sha256sum "$elf" /work/build/zephyr/zephyr.dts /work/build/zephyr/.config /work/python-inventory.txt /work/os-inventory.txt
+          echo "ZEPHYR_NATIVE_ENVIRONMENT_PASS toolchain=$MODE"
+          EOF
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --env "MODE=$MODE" --env HOME=/work/home --env XDG_CACHE_HOME=/work/home/.cache --tmpfs /tmp:rw,nosuid,nodev,size=256m --mount "type=bind,src=$PWD/out,dst=/work" "$(cat image.id)" bash /work/build-run.sh
