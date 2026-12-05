@@ -124,8 +124,19 @@ jobs:
           RUN mkdir -p /opt/firmware/zephyr && git -C /opt/firmware/zephyr init -q && git -C /opt/firmware/zephyr remote add origin https://github.com/zephyrproject-rtos/zephyr.git && git -C /opt/firmware/zephyr fetch --depth 1 origin "$ZEPHYR_REV" && git -C /opt/firmware/zephyr checkout --detach FETCH_HEAD && test "$(git -C /opt/firmware/zephyr rev-parse HEAD)" = "$ZEPHYR_REV"
           RUN pip install --no-cache-dir -r /opt/firmware/zephyr/scripts/requirements-base.txt && pip install --no-cache-dir west==1.5.0 pyelftools==0.33
           WORKDIR /opt/firmware
-          RUN west init -l zephyr && git config --system --add safe.directory /opt/firmware/zephyr
-          RUN if [ "$MODE" = sdk ]; then cd zephyr && west sdk install --version "$SDK_VERSION" --gnu-toolchains riscv64-zephyr-elf --no-hosttools --install-dir /opt/zephyr-sdk; fi
+          RUN west init -l zephyr && west config zephyr.base zephyr && git config --system --add safe.directory /opt/firmware/zephyr
+          RUN if [ "$MODE" = sdk ]; then \
+              test "$SDK_VERSION" = 1.0.1 && \
+              mkdir -p /tmp/sdk && cd /tmp/sdk && \
+              wget -q --tries=3 --timeout=90 https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v1.0.1/zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz && \
+              wget -q --tries=3 --timeout=90 https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v1.0.1/toolchain_gnu_linux-x86_64_riscv64-zephyr-elf.tar.xz && \
+              printf '%s\n' 'ca9bc0ff66fafca1dac9d592a36d953cf16d096a9d09b1c0357f021cf9f6a7eb  zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz' '01750834c471fbdb335c1b8b8aee17010a1968938957db85640c366235771a38  toolchain_gnu_linux-x86_64_riscv64-zephyr-elf.tar.xz' | sha256sum -c - && \
+              tar -xJf zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz -C /opt && \
+              mv /opt/zephyr-sdk-1.0.1 /opt/zephyr-sdk && \
+              tar -xJf toolchain_gnu_linux-x86_64_riscv64-zephyr-elf.tar.xz -C /opt/zephyr-sdk && \
+              test -x /opt/zephyr-sdk/riscv64-zephyr-elf/bin/riscv64-zephyr-elf-gcc && \
+              /opt/zephyr-sdk/setup.sh -c && rm -rf /tmp/sdk; \
+            fi
           ENV ZEPHYR_BASE=/opt/firmware/zephyr
           ENV QEMU_BIN_PATH=/usr/bin
           EOF
