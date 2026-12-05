@@ -1,0 +1,102 @@
+name: Public build-environment qualification
+on:
+  push:
+    paths:
+      - '.github/workflows/environment-qualification.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Native runner and OCI layout round trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          df -h .
+          free -h
+          docker version --format '{{.Server.Version}}'
+          if ! command -v oras >/dev/null; then
+            GOBIN="$RUNNER_TEMP/oci-bin" go install oras.land/oras/cmd/oras@v1.3.0
+            export PATH="$RUNNER_TEMP/oci-bin:$PATH"
+          fi
+          oras version
+          mkdir -p "$RUNNER_TEMP/oci-smoke/input/components"
+          cd "$RUNNER_TEMP/oci-smoke"
+          printf '#!/bin/sh\nprintf "synthetic-tool 1.0 Build 42\\n"\n' > input/tool.sh
+          printf 'public synthetic component\n' > input/components/support.txt
+          cd input
+          oras push --oci-layout ../layout:fixture tool.sh components/support.txt
+          cd ..
+          oras manifest fetch --oci-layout --output manifest.json layout:fixture
+          digest="sha256:$(sha256sum manifest.json | cut -d' ' -f1)"
+          oras pull --oci-layout --output restored "layout@$digest"
+          cmp input/tool.sh restored/tool.sh
+          cmp input/components/support.txt restored/components/support.txt
+          if oras pull --oci-layout --output rejected "layout@sha256:$(printf '%064d' 0)"; then
+            echo "unexpected acceptance of absent digest" >&2
+            exit 1
+          fi
+          echo "OCI_LAYOUT_ROUNDTRIP_PASS digest=$digest"
+      - name: Build and execute unprivileged offline Linux container
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/oci-smoke"
+          docker pull ubuntu:24.04
+          base="$(docker image inspect ubuntu:24.04 --format '{{index .RepoDigests 0}}')"
+          echo "BASE=$base"
+          mkdir context
+          cp -r restored context/
+          cat > context/Dockerfile <<'EOF'
+          ARG BASE
+          FROM ${BASE}
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends bash ca-certificates coreutils findutils libglib2.0-0 libx11-6 libxext6 libsm6 libxss1 libfontconfig1 libfreetype6 tcl && rm -rf /var/lib/apt/lists/*
+          RUN groupadd -g 10001 worker && useradd -m -u 10001 -g worker worker
+          COPY restored /opt/fixture/
+          RUN chmod 0555 /opt/fixture/tool.sh
+          USER 10001:10001
+          WORKDIR /tmp
+          ENTRYPOINT ["/opt/fixture/tool.sh"]
+          EOF
+          docker build --build-arg "BASE=$base" -t synthetic-runtime:local context
+          docker image inspect synthetic-runtime:local --format 'IMAGE_ID={{.Id}} SIZE={{.Size}}'
+          args=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=64m)
+          test "$(docker run "${args[@]}" synthetic-runtime:local)" = 'synthetic-tool 1.0 Build 42'
+          docker run "${args[@]}" --entrypoint /bin/bash synthetic-runtime:local -ec '
+            test "$(id -u)" = 10001
+            test -s /opt/fixture/components/support.txt
+            test ! -w /opt/fixture
+            test ! -e /var/run/docker.sock
+            printf "puts [expr {20 + 22}]\n" | tclsh | grep -Fx 42
+          '
+          echo CONTAINER_NATIVE_SMOKE_PASS
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - name: Native Windows PowerShell 5.1 contract
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'Expected native PS5.1' }
+          if (-not [Environment]::Is64BitProcess) { throw 'Expected x64' }
+          $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          try {
+            $p = Join-Path $root 'fixture.txt'
+            [IO.File]::WriteAllText($p, 'public synthetic fixture')
+            $hash = (Get-FileHash -Algorithm SHA256 $p).Hash
+            if ($hash.Length -ne 64) { throw 'Bad digest' }
+            & cmd.exe /d /c 'exit /b 0'
+            if ($LASTEXITCODE -ne 0) { throw 'Unexpected success-path failure' }
+            & cmd.exe /d /c 'exit /b 7'
+            if ($LASTEXITCODE -ne 7) { throw 'Native failure not observed' }
+            $LASTEXITCODE = 0
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw 'Fixture missing' }
+            Write-Output "PS51_NATIVE_SMOKE_PASS version=$($PSVersionTable.PSVersion)"
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
